@@ -1,5 +1,5 @@
 // Panel web de gestión (administrador y vendedor)
-const P = { me: null, tab: 'clientes', clients: [], zonas: null, zonaSel: null, filtroZona: 'Todas', filtroEmpresa: '', buscar: '', visitas: [], vFiltro: { mes: '', zona: '', resultado: '' }, control: null, cFecha: '', cUsuario: '', usuarios: [] };
+const P = { me: null, tab: 'clientes', clients: [], zonas: null, zonaSel: null, filtroZona: 'Todas', filtroEmpresa: '', buscar: '', visitas: [], vFiltro: { mes: '', zona: '', resultado: '' }, control: null, cFecha: '', cUsuario: '', usuarios: [], gest: null, gf: { v: 'act', mot: '', zona: '', q: '' } };
 const wrap = document.getElementById('wrap');
 let mapa = null;
 const ST = {
@@ -19,12 +19,12 @@ async function init() {
   P.vFiltro.mes = mesActual();
   P.cFecha = hoyISO();
   const t = (location.hash || '').slice(1);
-  if (['clientes', 'zonas', 'visitas', 'control'].includes(t) && (t !== 'control' || isAdmin())) P.tab = t;
+  if (['clientes', 'zonas', 'visitas', 'gestion', 'control'].includes(t) && (t !== 'control' || isAdmin())) P.tab = t;
   await abrir(P.tab);
 }
 
 function shell(inner, titulo) {
-  const tabs = [['clientes', 'Clientes'], ['zonas', 'Zonas del mes'], ['visitas', 'Visitas']];
+  const tabs = [['clientes', 'Clientes'], ['zonas', 'Zonas del mes'], ['visitas', 'Visitas'], ['gestion', 'Gestión comercial']];
   if (isAdmin()) tabs.push(['control', 'Control de jornada']);
   return `<div class="topbar"><div style="font-size:14px;font-weight:600">Recorridas · Gestión</div>
     <div style="display:flex;align-items:center;gap:10px;font-size:14px;flex-wrap:wrap">
@@ -45,6 +45,7 @@ async function abrir(tab) {
     if (tab === 'clientes') { [P.clients, P.ventas] = await Promise.all([api('/api/clients'), isAdmin() ? api('/api/ventas') : null]); renderClientes(); }
     else if (tab === 'zonas') { [P.zonas, P.grupos] = await Promise.all([api('/api/zones'), api('/api/grupos')]); if (!P.zonas.zonas.find((z) => z.zona === P.zonaSel)) P.zonaSel = P.zonas.zonas[0]?.zona || null; renderZonas(); }
     else if (tab === 'visitas') { await cargarVisitas(); }
+    else if (tab === 'gestion') { await cargarGestion(); }
     else if (tab === 'control') { if (!P.usuarios.length) P.usuarios = (await api('/api/users')).filter((u) => u.role === 'vendedor'); if (!P.cUsuario && P.usuarios[0]) P.cUsuario = String(P.usuarios[0].id); await cargarControl(); }
   } catch (err) { toast(err.message, 5000); }
 }
@@ -218,7 +219,7 @@ function tarjetaVentas() {
   return `<div class="card" style="padding:22px;display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:space-between">
     <div style="display:flex;flex-direction:column;gap:6px;max-width:720px">
       <div style="font-size:17px;font-weight:600">Planilla de ventas · Disco, Devoto y Geant</div>
-      <div style="font-size:14px;color:var(--muted)">Con la planilla de facturas, los supermercados sin ventas hace 30 días o más se sugieren primero cuando el vendedor elige su zona (después de los que quedaron pendientes). El orden de la recorrida no cambia. Cada sucursal se vincula por su <strong>código de ventas</strong> (ej.: DISCO27, DEV3005, GEANT1).</div>
+      <div style="font-size:14px;color:var(--muted)">Con la planilla de facturas, los supermercados sin ventas hace 30 días o más se sugieren primero cuando el vendedor elige su zona (después de los que quedaron pendientes). El orden de la recorrida no cambia. Cada sucursal se vincula por su <strong>código de ventas</strong> (ej.: DISCO27, DEV3005, GEANT1). Las facturas se van guardando mes a mes y alimentan <strong>Gestión comercial</strong> (quién compra menos o con menos frecuencia).</div>
       <div style="font-size:14px">${V.actualizado ? `Última carga: <strong>${esc(fechaCorta(V.actualizado))}</strong> · ${esc(V.archivo || '')} · ${V.vinculadas} de ${V.total} sucursales vinculadas` : '<span class="muted">Todavía no se cargó ninguna planilla.</span>'}</div>
     </div>
     <div style="display:flex;flex-wrap:wrap;gap:8px">
@@ -253,6 +254,7 @@ async function subirVentas(file) {
     bg.querySelector('.modal').innerHTML = `<h2>Planilla de ventas cargada</h2>
       <div class="okmsg">${r.total} sucursales con ventas (${esc(cad)}). ${r.vinculadas} vinculadas a clientes de las recorridas.</div>
       ${r.autoVinculadas.length ? `<div><strong>Vinculadas automáticamente por nombre</strong><div class="list-sm">${r.autoVinculadas.map((a) => `<div>${esc(a.nombre)} → <span class="mono">${esc(a.codigo)}</span></div>`).join('')}</div></div>` : ''}
+      ${r.historial?.facturas ? `<div style="font-size:15px">Historial de compras: ${r.historial.facturas} documentos del ${esc(r.historial.desde.split('-').reverse().join('/'))} al ${esc(r.historial.hasta.split('-').reverse().join('/'))}. <strong>${r.contactar}</strong> ${r.contactar === 1 ? 'cliente queda' : 'clientes quedan'} para contactar en la pestaña <strong>Gestión comercial</strong>.</div>` : ''}
       <div style="font-size:15px">${r.urgentes ? `<strong>${r.urgentes}</strong> ${r.urgentes === 1 ? 'supermercado aparece' : 'supermercados aparecen'} con prioridad por no tener ventas hace 30 días o más.` : 'Ningún supermercado vinculado tiene ventas atrasadas.'}</div>
       ${r.sin_vincular.length ? `<div><strong>Sin vincular (${r.sin_vincular.length})</strong> <span class="muted" style="font-size:14px">— si alguna se visita, poné su código en la columna "Código ventas".</span>${listaSinVincular(r.sin_vincular)}</div>` : ''}
       <div style="text-align:right"><button class="btn dark" data-close>Listo</button></div>`;
@@ -368,6 +370,134 @@ function renderVisitas() {
   on('vm', 'mes'); on('vz', 'zona'); on('vr', 'resultado');
 }
 
+// ---------- Gestión comercial ----------
+const G_EST = { sin: 'idle', con: 'warn', rec: 'warn', ok: 'ok', per: 'warn' };
+const G_VISTAS = [['act', 'Activas'], ['sin', 'Sin contactar'], ['seg', 'En seguimiento'], ['cer', 'Cerradas']];
+const G_MOT = [['', 'Todos los motivos'], ['atrasado', 'No compran / atrasados'], ['monto', 'Compran menos'], ['frecuencia', 'Compran con menos frecuencia'], ['sug', 'Con sugerencia del administrador']];
+const fDMA = (iso) => (iso ? iso.slice(0, 10).split('-').reverse().join('/') : '');
+const pctTxt = (x) => (x == null ? '—' : `${x >= 0 ? '+' : '−'}${Math.round(Math.abs(x) * 100)} %`);
+const plata = (x) => (x == null ? '—' : '$ ' + Math.round(x).toLocaleString('es-UY'));
+
+async function cargarGestion() {
+  const [g, cl] = await Promise.all([api('/api/gestion'), isAdmin() && !P.clients.length ? api('/api/clients') : null]);
+  P.gest = g;
+  if (cl) P.clients = cl;
+  renderGestion();
+}
+
+function filtrarGestion() {
+  const f = P.gf;
+  const q = f.q.trim().toLowerCase();
+  return P.gest.casos.filter((k) => {
+    if (f.v === 'act' && !k.activo) return false;
+    if (f.v === 'sin' && !(k.activo && k.estado === 'sin')) return false;
+    if (f.v === 'seg' && !(k.activo && k.estado !== 'sin')) return false;
+    if (f.v === 'cer' && k.activo) return false;
+    if (f.mot === 'sug' && !k.sugerencias.length) return false;
+    if (f.mot === 'atrasado' && !k.alertas.some((a) => a.tipo === 'atrasado' || a.tipo === 'sin_compra')) return false;
+    if (f.mot && f.mot !== 'sug' && f.mot !== 'atrasado' && !k.alertas.some((a) => a.tipo === f.mot)) return false;
+    if (f.zona && k.cliente.grupo !== f.zona) return false;
+    if (q && !(`${k.cliente.nombre} ${k.cliente.codigo} ${k.cliente.zona}`).toLowerCase().includes(q)) return false;
+    return true;
+  });
+}
+
+function renderGestion() {
+  const g = P.gest, R = g.resumen, adm = isAdmin();
+  const lista = filtrarGestion();
+  const zonas = [...new Set(g.casos.map((k) => k.cliente.grupo))].sort((a, b) => a.localeCompare(b, 'es'));
+  const kpi = (l, v, sub, color) => `<div class="card kpi"><div class="l">${l}</div><div class="v" ${color ? `style="color:${color}"` : ''}>${v}</div>${sub ? `<div class="l">${sub}</div>` : ''}</div>`;
+  wrap.innerHTML = shell(`
+    <div class="card" style="padding:18px 22px;display:flex;flex-direction:column;gap:6px">
+      <div style="font-size:17px;font-weight:600">A quién contactar y por qué</div>
+      <div style="font-size:14px;color:var(--muted);max-width:900px">Sale del análisis de las compras de cada sucursal (planilla de ventas) con las reglas de <strong>Platero · Gestión Comercial</strong>:
+        <strong>atrasado</strong> = pasó su ritmo de compra + 30 % sin comprar; <strong>compra menos</strong> o <strong>con menos frecuencia</strong> = 30 % menos de monto o de compras en los últimos ${g.ventana} días contra el mismo período del año pasado.
+        ${adm ? 'Tus sugerencias le aparecen al vendedor en el celular y, si marcás «priorizar», la sucursal entra primero en su recorrida.' : 'Las sugerencias del administrador aparecen destacadas.'}</div>
+      <div style="font-size:14px">${g.corte ? `Ventas al <strong>${fDMA(g.corte)}</strong> (historial desde ${fDMA(g.desde)})` : `<span class="err" style="display:inline-block">Todavía no hay historial de ventas. ${adm ? 'Subí la planilla de ventas en la pestaña Clientes.' : 'El administrador tiene que subir la planilla de ventas.'}</span>`}</div>
+    </div>
+    <div class="kpis">
+      ${kpi('Para contactar', R.activos, `${R.sin} sin contactar · ${R.seguimiento} en seguimiento`, 'var(--blue-ink)')}
+      ${kpi('Volver a contactar', R.volver, 'contactados hace más de 7 días')}
+      ${kpi('No compran o atrasados', R.atrasados, '', 'var(--orange)')}
+      ${kpi('Compran menos', R.monto, '30 % menos de monto')}
+      ${kpi('Menos frecuencia', R.frecuencia, '30 % menos de compras')}
+      ${kpi('Recuperados', R.recuperados90, `${R.perdidos90} perdidos · últimos 90 días`, 'var(--green-ink)')}
+    </div>
+    <div class="chips">${G_VISTAS.map(([k, l]) => `<button class="chipb" data-act="gv" data-v="${k}" aria-pressed="${P.gf.v === k}">${l}</button>`).join('')}</div>
+    <div class="fil">
+      <select id="gmot" aria-label="Motivo">${G_MOT.map(([k, l]) => `<option value="${k}" ${P.gf.mot === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      <select id="gzona" aria-label="Zona"><option value="">Todas las zonas</option>${zonas.map((z) => `<option ${P.gf.zona === z ? 'selected' : ''}>${esc(z)}</option>`).join('')}</select>
+      <input type="search" id="gq" placeholder="Buscar sucursal…" value="${esc(P.gf.q)}">
+      <span style="margin-left:auto;display:flex;gap:8px;flex-wrap:wrap">
+        ${adm ? '<button class="btn" data-act="gsug">Nueva sugerencia</button>' : ''}
+        <a class="btn dark" href="/api/gestion-export">Exportar a Excel</a></span>
+    </div>
+    <div class="card tbl">${lista.length ? `<table><thead><tr><th>Sucursal</th><th>Motivo</th><th>Última compra</th><th>Compra cada</th><th>Últimos ${g.ventana} días</th><th>Estado</th><th></th></tr></thead><tbody>
+      ${lista.map((k) => {
+        const a = k.analisis || {}, cp = a.comp;
+        return `<tr data-c="${k.cliente.id}">
+          <td style="white-space:normal;min-width:200px"><div style="display:flex;gap:8px;align-items:center"><span class="badge ${k.cliente.empresa}">${k.cliente.empresa}</span><strong>${esc(k.cliente.nombre)}</strong></div><div class="muted" style="font-size:13px">${esc(k.cliente.grupo)}${k.cliente.codigo ? ` · <span class="mono">${esc(k.cliente.codigo)}</span>` : ''}</div></td>
+          <td style="white-space:normal;min-width:260px;font-size:14px">${k.sugerencias.map((s) => `<div style="background:#FFF6DA;border-radius:6px;padding:4px 8px;margin-bottom:4px"><strong>Sugerencia:</strong> ${esc(s.texto)}${s.prioriza ? ' <span class="pill warn">prioridad</span>' : ''}</div>`).join('')}${k.alertas.map((x) => `<div style="color:${x.nivel === 'alta' ? 'var(--orange-ink)' : 'var(--ink2)'}">● ${esc(x.texto)}</div>`).join('')}</td>
+          <td class="mono" style="font-size:14px">${a.ultima ? `${fDMA(a.ultima)}<div class="muted" style="font-size:12px">hace ${a.dias} d</div>` : '—'}</td>
+          <td class="mono" style="font-size:14px">${a.metodo === 'propio' ? `${a.ritmo} d` : '—'}</td>
+          <td style="font-size:14px">${cp ? `${cp.compras} compras <span class="muted">(antes ${cp.comprasAntes})</span>${cp.cambioMonto != null ? `<div>monto <strong style="color:${cp.cambioMonto <= -0.3 ? 'var(--orange-ink)' : 'inherit'}">${pctTxt(cp.cambioMonto)}</strong>${adm ? ` <span class="muted" style="font-size:12px">${plata(cp.monto)}</span>` : ''}</div>` : ''}` : '<span class="muted">—</span>'}</td>
+          <td style="white-space:normal;min-width:160px"><span class="pill ${G_EST[k.estado]}">${esc(k.estado_txt)}</span>${k.volver ? ' <span class="pill warn">Volver a contactar</span>' : ''}
+            ${k.ultimo ? `<div class="muted" style="font-size:12px;margin-top:3px">${esc(k.ultimo.por)} · ${esc(new Date(k.ultimo.at).toLocaleDateString('es-UY', { timeZone: TZ }))}${k.ultimo.comentario ? `<br>${esc(k.ultimo.comentario)}` : ''}</div>` : ''}</td>
+          <td><div style="display:flex;gap:6px"><button class="btn sm" data-act="gdet">Ver y registrar</button>${adm ? '<button class="btn sm" data-act="gsug">Sugerir</button>' : ''}</div></td></tr>`;
+      }).join('')}</tbody></table>` : '<div style="padding:30px;text-align:center" class="muted">No hay clientes con esos filtros.</div>'}</div>`, 'Gestión comercial');
+  const on = (id, k, ev = 'change') => document.getElementById(id).addEventListener(ev, (e) => { P.gf[k] = e.target.value; renderGestion(); if (k === 'q') { const i = document.getElementById('gq'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); } });
+  on('gmot', 'mot'); on('gzona', 'zona'); on('gq', 'q', 'input');
+}
+
+async function detalleGestion(id) {
+  const d = await api('/api/gestion/' + id);
+  const adm = isAdmin(), k = d.caso;
+  const max = Math.max(1, ...(d.meses || []).map((m) => (adm ? m.monto : m.compras)));
+  const MESES = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+  const bg = modal(`<h2>${esc(d.cliente.nombre)}</h2>
+    <div class="muted" style="font-size:14px;margin-top:-8px">${esc(d.cliente.zona)}${d.cliente.codigo ? ` · <span class="mono">${esc(d.cliente.codigo)}</span>` : ' · sin código de ventas'}</div>
+    ${k ? `<div style="display:flex;flex-direction:column;gap:4px">${k.alertas.map((x) => `<div style="color:${x.nivel === 'alta' ? 'var(--orange-ink)' : 'var(--ink2)'}">● ${esc(x.texto)}</div>`).join('')}<div><span class="pill ${G_EST[k.estado]}">${esc(k.estado_txt)}</span></div></div>` : '<div class="muted">Sin alarmas ahora.</div>'}
+    ${d.meses ? `<div><div style="font-size:13px;font-weight:600;margin-bottom:6px">${adm ? 'Compras netas' : 'Cantidad de compras'} por mes · últimos 12 meses</div>
+      <div style="display:flex;align-items:flex-end;gap:4px;height:90px">${d.meses.map((m) => { const v = adm ? m.monto : m.compras; return `<div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:3px" title="${MESES[Number(m.mes.slice(5)) - 1]}: ${m.compras} compras${adm ? ' · ' + plata(m.monto) : ''}"><div style="width:100%;background:${v > 0 ? 'var(--green)' : 'var(--line2)'};height:${Math.max(3, Math.max(0, v) / max * 66)}px;border-radius:3px 3px 0 0"></div><span style="font-size:10px" class="muted">${MESES[Number(m.mes.slice(5)) - 1]}</span></div>`; }).join('')}</div></div>` : ''}
+    <div><div style="font-size:13px;font-weight:600;margin-bottom:6px">Sugerencias del administrador</div>
+      ${d.sugerencias.length ? `<div class="list-sm">${d.sugerencias.map((s) => `<div style="display:flex;justify-content:space-between;gap:10px;align-items:center;${s.activa ? '' : 'opacity:.55'}"><span>${esc(s.texto)}${s.prioriza ? ' <span class="pill warn">prioridad</span>' : ''}<br><span class="muted" style="font-size:12px">${esc(s.por)} · ${esc(new Date(s.at).toLocaleDateString('es-UY', { timeZone: TZ }))}${s.activa ? '' : ' · cerrada'}</span></span>${adm && s.activa ? `<button class="btn sm" data-sdel="${s.id}">Quitar</button>` : ''}</div>`).join('')}</div>` : '<div class="muted" style="font-size:14px">Ninguna.</div>'}</div>
+    <form id="greg" style="display:flex;flex-direction:column;gap:10px;border-top:1px solid var(--line2);padding-top:12px">
+      <div style="font-size:15px;font-weight:600">Registrar gestión</div>
+      <label class="f">Qué pasó<select name="estado"><option value="con">Lo contacté</option><option value="ok">Hizo pedido · recuperado</option><option value="per">No va a comprar · perdido</option></select></label>
+      <label class="f">Comentario<textarea name="comentario" rows="2" style="border:1px solid #C9C7BE;border-radius:10px;padding:10px;font-size:15px"></textarea></label>
+      <div style="display:flex;gap:10px;justify-content:flex-end"><button type="button" class="btn" data-close>Cerrar</button><button class="btn dark">Guardar</button></div></form>
+    ${d.log.length ? `<div><div style="font-size:13px;font-weight:600;margin-bottom:6px">Historial</div><div class="list-sm">${d.log.map((l) => `<div><strong>${esc(l.estado_txt)}</strong> · ${esc(l.por)} · <span class="mono" style="font-size:12px">${esc(new Date(l.at).toLocaleString('es-UY', { timeZone: TZ }))}</span>${l.comentario ? `<br>${esc(l.comentario)}` : ''}</div>`).join('')}</div></div>` : ''}`);
+  bg.querySelector('#greg').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    try { const r = await api('/api/gestion/' + id, { json: { estado: f.estado.value, comentario: f.comentario.value } }); bg.remove(); toast(`${d.cliente.nombre}: ${r.estado_txt}`); await cargarGestion(); }
+    catch (err) { toast(err.message, 5000); }
+  });
+  bg.querySelectorAll('[data-sdel]').forEach((b) => b.addEventListener('click', async () => {
+    try { await api('/api/sugerencias/' + b.dataset.sdel, { method: 'DELETE' }); bg.remove(); toast('Sugerencia quitada.'); await cargarGestion(); }
+    catch (err) { toast(err.message, 5000); }
+  }));
+}
+
+function nuevaSugerencia(clientId) {
+  const cl = P.clients.slice().sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
+  const fijo = clientId ? cl.find((c) => c.id === clientId) : null;
+  const bg = modal(`<h2>Sugerencia para el vendedor</h2>
+    <form id="fsug" style="display:flex;flex-direction:column;gap:12px">
+      ${fijo ? `<div style="font-size:16px"><span class="badge ${fijo.empresa}">${fijo.empresa}</span> <strong>${esc(fijo.nombre)}</strong> <span class="muted">· ${esc(fijo.zona)}</span></div><input type="hidden" name="client_id" value="${fijo.id}">`
+        : `<label class="f">Sucursal<select name="client_id" required><option value="">Elegí la sucursal…</option>${cl.map((c) => `<option value="${c.id}">${esc(c.nombre)} · ${esc(c.zona)}</option>`).join('')}</select></label>`}
+      <label class="f">Qué tiene que hacer<textarea name="texto" rows="3" required placeholder="Ej.: ofrecerle la promo de carbón 4 kg, preguntar por qué bajó el pedido" style="border:1px solid #C9C7BE;border-radius:10px;padding:10px;font-size:15px"></textarea></label>
+      <label style="display:flex;gap:10px;align-items:center;font-size:15px"><input type="checkbox" name="prioriza" style="width:20px;height:20px"> Priorizar en su recorrida (entra primero cuando vaya a esa zona)</label>
+      <div style="display:flex;gap:10px;justify-content:flex-end"><button type="button" class="btn" data-close>Cancelar</button><button class="btn dark">Enviar al vendedor</button></div></form>`);
+  const f = bg.querySelector('#fsug');
+  f.texto.focus();
+  f.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try { await api('/api/sugerencias', { json: { client_id: Number(f.client_id.value), texto: f.texto.value, prioriza: f.prioriza.checked } }); bg.remove(); toast('Sugerencia enviada al vendedor.'); await cargarGestion(); }
+    catch (err) { toast(err.message, 5000); }
+  });
+}
+
 // ---------- Control de jornada ----------
 async function cargarControl() {
   P.control = await api(`/api/control?fecha=${P.cFecha}&usuario=${P.cUsuario}`);
@@ -447,6 +577,9 @@ wrap.addEventListener('click', async (e) => {
     else if (act === 'fz') { P.filtroZona = el.dataset.z; renderClientes(); }
     else if (act === 'nueva') nuevaSucursal();
     else if (act === 'sinvinc') verSinVincular();
+    else if (act === 'gv') { P.gf.v = el.dataset.v; renderGestion(); }
+    else if (act === 'gdet') await detalleGestion(Number(el.closest('tr').dataset.c));
+    else if (act === 'gsug') { if (!P.clients.length) P.clients = await api('/api/clients'); nuevaSugerencia(el.closest('tr') ? Number(el.closest('tr').dataset.c) : null); }
     else if (act === 'gauto') {
       P.gkm = Number(document.getElementById('gkm').value);
       P.gruposAbierto = true;
