@@ -231,6 +231,16 @@ function cadenaDe(cliente, codigo) {
   return null;
 }
 
+function aNumero(v) {
+  if (v && typeof v === 'object' && v.result != null) v = v.result;
+  if (typeof v === 'number') return v;
+  const t = cellText(v).replace(/[^0-9.,-]/g, '');
+  if (!t) return null;
+  // 1.234,56 (Uruguay) o 1234.56
+  const n = /,\d{1,2}$/.test(t) ? Number(t.replace(/\./g, '').replace(',', '.')) : Number(t.replace(/,/g, ''));
+  return Number.isFinite(n) ? n : null;
+}
+
 function aFecha(v) {
   if (v instanceof Date) return v;
   if (typeof v === 'number' && v > 20000 && v < 80000) return new Date(Math.round((v - 25569) * 86400000));
@@ -256,6 +266,8 @@ async function readVentas(buffer) {
         else if (h === 'documento') m.doc = col;
         else if (h === 'cliente') m.cliente = col;
         else if (h === 'sucursal') m.suc.push(col);
+        else if (/^(importe|monto|total)/.test(h) && !m.importe) m.importe = col;
+        else if (/^(numero|nro|n)$/.test(h) && !m.num) m.num = col;
       });
       if (m.fecha && m.cliente && m.suc.length) { hdr = r; cols = m; break; }
     }
@@ -267,14 +279,22 @@ async function readVentas(buffer) {
       if (spaces[1] < spaces[0]) { codeCol = cols.suc[1]; nameCol = cols.suc[0]; }
     }
     const out = new Map();
+    const facturas = [];
     let filas = 0;
     for (let r = hdr + 1; r <= ws.rowCount; r++) {
       const row = ws.getRow(r);
       const fecha = aFecha(row.getCell(cols.fecha).value);
       if (!fecha) continue;
-      const doc = cols.doc ? cellText(row.getCell(cols.doc).value) : 'FAC';
-      if (!/FAC/i.test(doc) || /CRED|NC/i.test(doc)) continue; // solo facturas, no notas de crédito
+      const doc = cellText(cols.doc ? row.getCell(cols.doc).value : 'FAC').trim().toUpperCase();
       const codigo = cellText(row.getCell(codeCol).value).trim().toUpperCase().replace(/\s+/g, '');
+      const esNc = /CRED|NC/i.test(doc);
+      // Historial para el análisis comercial: facturas y notas de crédito de todas las sucursales con código
+      if (codigo && codigo !== 'N/A' && codigo !== 'NULL' && (esNc || /FAC|TICK/i.test(doc))) {
+        const imp = cols.importe ? aNumero(row.getCell(cols.importe).value) : null;
+        const numero = cols.num ? cellText(row.getCell(cols.num).value).trim() : '';
+        facturas.push({ codigo, fecha: fecha.toISOString().slice(0, 10), doc, numero: numero || `f${r}`, importe: Number.isFinite(imp) ? Math.abs(imp) : null, nc: esNc ? 1 : 0 });
+      }
+      if (!/FAC/i.test(doc) || esNc) continue; // solo facturas, no notas de crédito
       const cadena = cadenaDe(cellText(row.getCell(cols.cliente).value), codigo);
       if (!cadena || !codigo || codigo === 'N/A') continue;
       filas++;
@@ -285,7 +305,7 @@ async function readVentas(buffer) {
       if (!e.nombre && nombre && nombre !== 'null') e.nombre = nombre;
       out.set(codigo, e);
     }
-    if (out.size) return { hoja: ws.name, filas, sucursales: [...out.values()].map((e) => ({ ...e, ultima: e.ultima.toISOString().slice(0, 10) })) };
+    if (out.size || facturas.length) return { hoja: ws.name, filas, facturas, sucursales: [...out.values()].map((e) => ({ ...e, ultima: e.ultima.toISOString().slice(0, 10) })) };
   }
   throw new Error('No encontré ventas de Disco, Devoto o Geant. La planilla tiene que tener columnas FECHA, DOCUMENTO, CLIENTE y SUCURSAL.');
 }

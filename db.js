@@ -18,6 +18,10 @@ CREATE TABLE IF NOT EXISTS ventas (codigo TEXT PRIMARY KEY, cadena TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS ajustes (clave TEXT PRIMARY KEY, valor TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS geocache (q TEXT PRIMARY KEY, lat REAL, lng REAL, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS zona_grupos (barrio TEXT PRIMARY KEY, grupo TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ventas_fact (codigo TEXT NOT NULL, fecha TEXT NOT NULL, doc TEXT NOT NULL, numero TEXT NOT NULL, importe REAL, nc INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (codigo, fecha, doc, numero));
+CREATE TABLE IF NOT EXISTS gestion_estado (client_id INTEGER PRIMARY KEY REFERENCES clients(id) ON DELETE CASCADE, estado TEXT NOT NULL, venta_ref TEXT, user_id INTEGER, at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS gestion_log (id INTEGER PRIMARY KEY, client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE, user_id INTEGER NOT NULL REFERENCES users(id), at TEXT NOT NULL, estado TEXT NOT NULL, comentario TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS sugerencias (id INTEGER PRIMARY KEY, client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE, texto TEXT NOT NULL, prioriza INTEGER NOT NULL DEFAULT 0, activa INTEGER NOT NULL DEFAULT 1, user_id INTEGER NOT NULL REFERENCES users(id), at TEXT NOT NULL, cerrada_at TEXT);
 CREATE TABLE IF NOT EXISTS visits (id INTEGER PRIMARY KEY, plan_item_id INTEGER NOT NULL UNIQUE REFERENCES plan_items(id) ON DELETE CASCADE, plan_id INTEGER NOT NULL REFERENCES plans(id), client_id INTEGER NOT NULL REFERENCES clients(id), user_id INTEGER NOT NULL REFERENCES users(id), result TEXT NOT NULL, arrived_at TEXT NOT NULL, lat REAL, lng REAL, acc REAL, saved_at TEXT, comment TEXT NOT NULL DEFAULT '', photo_file TEXT, photo_at TEXT, photo_lat REAL, photo_lng REAL, photo_acc REAL);`;
 
 const SCHEMA_PG = SCHEMA_SQLITE
@@ -30,7 +34,9 @@ CREATE INDEX IF NOT EXISTS idx_items_client ON plan_items(client_id);
 CREATE INDEX IF NOT EXISTS idx_items_plan ON plan_items(plan_id);
 CREATE INDEX IF NOT EXISTS idx_visits_client ON visits(client_id, arrived_at);
 CREATE INDEX IF NOT EXISTS idx_visits_plan ON visits(plan_id);
-CREATE INDEX IF NOT EXISTS idx_plans_user ON plans(user_id, started_at);`;
+CREATE INDEX IF NOT EXISTS idx_plans_user ON plans(user_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_fact_fecha ON ventas_fact(fecha);
+CREATE INDEX IF NOT EXISTS idx_glog_client ON gestion_log(client_id, at);`;
 
 // Convierte ? y @nombre a $1, $2… para PostgreSQL
 function toPg(sql, params) {
@@ -65,7 +71,7 @@ if (PG) {
     async get(sql, p) { const q = toPg(sql, norm(p)); return (await client.query(q.text, q.values)).rows[0]; },
     async run(sql, p) {
       let s = sql;
-      if (/^\s*INSERT\s+INTO\s+(users|clients|plans|plan_items|visits)\b/i.test(s) && !/RETURNING/i.test(s)) s += ' RETURNING id';
+      if (/^\s*INSERT\s+INTO\s+(users|clients|plans|plan_items|visits|gestion_log|sugerencias)\b/i.test(s) && !/RETURNING/i.test(s)) s += ' RETURNING id';
       const q = toPg(s, norm(p));
       const r = await client.query(q.text, q.values);
       return { changes: r.rowCount, id: r.rows[0]?.id };
