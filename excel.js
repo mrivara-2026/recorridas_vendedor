@@ -7,99 +7,125 @@ function norm(s) {
   return String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 }
 
-// Carga un .xlsx; si falla por comentarios/notas (archivos hechos con otros programas), los quita y reintenta
-async function loadXlsx(buffer) {
-  const wb = new ExcelJS.Workbook();
-  try { await wb.xlsx.load(buffer); return wb; } catch (err) {
-    const JSZip = require('jszip');
-    const zip = await JSZip.loadAsync(buffer);
-    for (const name of Object.keys(zip.files)) {
-      if (/comments\d*\.xml$|vmlDrawing\d*\.vml$|threadedComments/i.test(name)) zip.remove(name);
-    }
-    for (const name of Object.keys(zip.files)) {
-      if (/^xl\/worksheets\/sheet\d+\.xml$/.test(name)) {
-        const x = await zip.file(name).async('string');
-        zip.file(name, x.replace(/<legacyDrawing[^>]*\/>/g, ''));
-      } else if (/_rels\/.*\.rels$/.test(name)) {
-        const x = await zip.file(name).async('string');
-        zip.file(name, x.replace(/<Relationship[^>]*(comments|vmlDrawing|threadedComment)[^>]*\/>/gi, ''));
-      } else if (name === '[Content_Types].xml') {
-        const x = await zip.file(name).async('string');
-        zip.file(name, x.replace(/<Override[^>]*comments[^>]*\/>/gi, ''));
-      }
-    }
-    const limpio = await zip.generateAsync({ type: 'nodebuffer' });
-    const wb2 = new ExcelJS.Workbook();
-    await wb2.xlsx.load(limpio);
-    return wb2;
-  }
-}
-
 function cellText(v) {
   if (v == null) return '';
+  if (v instanceof Date) return v.toISOString();
   if (typeof v === 'object') {
     if (v.text) return String(v.text);
     if (v.hyperlink) return String(v.hyperlink);
     if (v.richText) return v.richText.map((r) => r.text).join('');
-    if (v.error) return '';
-    if (v.result != null) return typeof v.result === 'object' ? cellText(v.result) : String(v.result);
-    if (v instanceof Date) return v.toISOString();
-    return '';
+    if (v.result != null) return cellText(v.result);
   }
   return String(v);
 }
 
-const HEADERS = {
-  empresa: (h) => h === 'empresa',
-  nombre: (h) => h === 'nombre' || h === 'sucursal' || h === 'comercio',
-  direccion: (h) => h.startsWith('direccion'),
-  zona: (h) => h === 'zona' || h === 'barrio' || h.startsWith('zona '),
-  horario: (h) => h.startsWith('horario'),
-  codigo: (h) => h.startsWith('codigo'),
-  link: (h) => h.includes('link') || h.includes('maps') || h.includes('ubicacion')
-};
-
-const EXAMPLE_NAMES = new Set(['restaurante ejemplo', 'supermercado ejemplo suc centro']);
-
-async function readRows(buffer, filename) {
-  let wb = new ExcelJS.Workbook();
+async function loadWorkbook(buffer, filename) {
+  const wb = new ExcelJS.Workbook();
   if (/\.csv$/i.test(filename || '')) {
-    let text = buffer.toString('utf8').replace(/^﻿/, '');
+    const text = buffer.toString('utf8').replace(/^﻿/, '');
     const first = text.split(/\r?\n/)[0] || '';
     const delimiter = (first.match(/;/g) || []).length > (first.match(/,/g) || []).length ? ';' : ',';
     await wb.csv.read(Readable.from([text]), { parserOptions: { delimiter } });
   } else {
-    wb = await loadXlsx(buffer);
+    await wb.xlsx.load(buffer);
   }
-  const ws = wb.worksheets.find((w) => /cliente/i.test(w.name)) || wb.worksheets[0];
-  if (!ws) throw new Error('El archivo no tiene hojas.');
-  let headerRow = null, map = null;
-  for (let r = 1; r <= Math.min(10, ws.rowCount); r++) {
-    const row = ws.getRow(r);
+  return wb;
+}
+
+// ---------- Comercios ----------
+const TIPOS = { serrana: 'serrana', man: 'serrana', 'cliente bec': 'cliente', cliente: 'cliente', bec: 'cliente', 'prospecto bec': 'prospecto', prospecto: 'prospecto' };
+const TIPO_NOMBRE = { serrana: 'Serrana', cliente: 'Cliente BEC', prospecto: 'Prospecto BEC' };
+const CADENAS = { 'grupo disco': 'Grupo Disco', 'tienda inglesa': 'Tienda Inglesa', otra: 'Otra' };
+const CIUDADES = { montevideo: 'Montevideo', 'ciudad de la costa': 'Ciudad de la Costa' };
+
+const HEADERS = {
+  tipo: (h) => h === 'tipo',
+  empresa: (h) => h === 'empresa',
+  cadena: (h) => h === 'cadena',
+  nombre: (h) => h === 'nombre' || h === 'sucursal' || h === 'comercio',
+  direccion: (h) => h.startsWith('direccion'),
+  zona: (h) => h === 'zona' || h === 'barrio' || h.startsWith('zona '),
+  ciudad: (h) => h === 'ciudad',
+  horario: (h) => h.startsWith('horario'),
+  link: (h) => h.includes('link') || h.includes('maps'),
+  visitas_anio: (h) => h.startsWith('visitas por ano') || h.startsWith('visitas al ano') || h === 'frecuencia',
+  volver_meses: (h) => h.startsWith('volver en'),
+  codigo_ventas: (h) => h.startsWith('codigo ventas') || h === 'codigo de ventas',
+  contacto: (h) => h === 'contacto',
+  telefono: (h) => h.startsWith('telefono'),
+  observaciones: (h) => h.startsWith('observacion')
+};
+
+const EXAMPLE_NAMES = new Set(['restaurante ejemplo', 'supermercado ejemplo suc centro', 'disco ejemplo', 'parrillada ejemplo', 'pizzeria ejemplo']);
+
+function headerMap(ws, needed) {
+  for (let r = 1; r <= Math.min(30, ws.rowCount); r++) {
     const m = {};
-    row.eachCell({ includeEmpty: false }, (cell, col) => {
+    ws.getRow(r).eachCell({ includeEmpty: false }, (cell, col) => {
       const h = norm(cellText(cell.value));
       for (const [key, test] of Object.entries(HEADERS)) if (!m[key] && test(h)) { m[key] = col; break; }
     });
-    if (m.nombre && m.empresa) { headerRow = r; map = m; break; }
+    if (needed(m)) return { row: r, map: m };
   }
-  if (!map) throw new Error('No encontré los encabezados. La primera fila debe tener: Empresa, Nombre, Dirección, Zona, Horario, Link Google Maps.');
+  return null;
+}
+
+async function readComercios(buffer, filename) {
+  const wb = await loadWorkbook(buffer, filename);
+  const ws = wb.worksheets.find((w) => /comercio|cliente/i.test(w.name)) || wb.worksheets[0];
+  if (!ws) throw new Error('El archivo no tiene hojas.');
+  const hm = headerMap(ws, (m) => m.nombre && (m.tipo || m.empresa));
+  if (!hm) throw new Error('No encontré los encabezados. La primera fila debe tener: Tipo, Cadena, Nombre, Dirección, Barrio, Ciudad… (usá la plantilla).');
+  const { row: headerRow, map } = hm;
   const rows = [];
   for (let r = headerRow + 1; r <= ws.rowCount; r++) {
     const row = ws.getRow(r);
     const get = (k) => (map[k] ? cellText(row.getCell(map[k]).value).trim() : '');
-    const rec = { fila: r, empresa: get('empresa').toUpperCase(), nombre: get('nombre'), direccion: get('direccion'), zona: get('zona'), horario: get('horario'), link: get('link'), codigo: get('codigo').toUpperCase().replace(/\s+/g, '') };
-    if (!rec.empresa && !rec.nombre && !rec.direccion && !rec.link) continue;
-    if (/^(obligatorio|opcional)$/i.test(rec.empresa) || /^(obligatorio|opcional)$/i.test(rec.nombre)) continue;
-    if (EXAMPLE_NAMES.has(norm(rec.nombre))) continue;
+    const rec = { fila: r };
+    for (const k of Object.keys(HEADERS)) rec[k] = get(k);
+    if (!rec.nombre && !rec.direccion && !rec.link) continue;
+    if (/^(obligatorio|opcional)/i.test(rec.nombre) || /^(obligatorio|opcional)/i.test(rec.tipo)) continue;
+    if (EXAMPLE_NAMES.has(norm(rec.nombre)) || /ejemplo/i.test(rec.observaciones)) continue;
     rows.push(rec);
   }
-  return rows;
+  return { rows, barrios: readBarriosSheet(wb), listas: readListasSheet(wb) };
+}
+
+function readBarriosSheet(wb) {
+  const ws = wb.worksheets.find((w) => norm(w.name) === 'barrios');
+  if (!ws) return null;
+  const out = [];
+  for (let r = 2; r <= ws.rowCount; r++) {
+    const row = ws.getRow(r);
+    const nombre = cellText(row.getCell(1).value).trim();
+    if (!nombre) continue;
+    const ciudad = CIUDADES[norm(cellText(row.getCell(2).value))] || 'Montevideo';
+    const linderos = cellText(row.getCell(3).value).split(',').map((s) => s.trim()).filter(Boolean);
+    out.push({ nombre, ciudad, linderos });
+  }
+  return out.length ? out : null;
+}
+
+const LISTA_KEYS = { 'comentarios prospecto bec': 'comentario_prospecto', 'comentarios cliente bec': 'comentario_cliente', 'comentarios serrana': 'comentario_serrana', 'motivos de no visita': 'motivo_no' };
+function readListasSheet(wb) {
+  const ws = wb.worksheets.find((w) => norm(w.name) === 'listas');
+  if (!ws) return null;
+  const out = {};
+  ws.getRow(1).eachCell({ includeEmpty: false }, (cell, col) => {
+    const key = LISTA_KEYS[norm(cellText(cell.value))];
+    if (!key) return;
+    const vals = [];
+    for (let r = 2; r <= ws.rowCount; r++) { const v = cellText(ws.getRow(r).getCell(col).value).trim(); if (v) vals.push(v); }
+    if (vals.length) out[key] = vals;
+  });
+  return Object.keys(out).length ? out : null;
 }
 
 function cleanHorario(h) {
   return String(h || '').replace(/\s*[-–a]\s*/g, '–').replace(/\s+/g, ' ').trim();
 }
+
+function intOrNull(v) { const n = parseInt(String(v ?? '').replace(/[^\d-]/g, ''), 10); return Number.isFinite(n) ? n : null; }
 
 async function mapLimit(items, limit, fn) {
   const out = new Array(items.length);
@@ -110,65 +136,72 @@ async function mapLimit(items, limit, fn) {
   return out;
 }
 
+// Normaliza una fila (de la planilla o del formulario) a un comercio. Devuelve { rec } o { problems }.
+async function normalizar(r, barriosConocidos) {
+  const problems = [];
+  const tipo = TIPOS[norm(r.tipo)] || (r.empresa ? TIPOS[norm(r.empresa)] : null);
+  if (!tipo) problems.push('Tipo debe ser Serrana, Cliente BEC o Prospecto BEC');
+  if (!r.nombre) problems.push('Falta el nombre');
+  if (!r.zona) problems.push('Falta el barrio');
+  const conocido = barriosConocidos.get(norm(r.zona));
+  const ciudad = r.ciudad ? CIUDADES[norm(r.ciudad)] : (conocido?.ciudad || 'Montevideo');
+  if (!ciudad) problems.push('Ciudad debe ser Montevideo o Ciudad de la Costa');
+  const zona = conocido?.nombre || String(r.zona || '').trim();
+  let coords = null;
+  if (r.link) {
+    coords = await resolveLink(r.link);
+    if (!coords) problems.push('No se pudo leer la ubicación del link de Maps');
+  }
+  if (problems.length) return { problems };
+  const visitas = intOrNull(r.visitas_anio);
+  const volver = intOrNull(r.volver_meses);
+  return {
+    rec: {
+      fila: r.fila, tipo, empresa: tipo === 'serrana' ? 'MAN' : 'BEC',
+      cadena: tipo === 'serrana' ? (CADENAS[norm(r.cadena)] || 'Otra') : '',
+      nombre: String(r.nombre).trim(), direccion: String(r.direccion || '').trim(), zona, ciudad, horario: cleanHorario(r.horario), link: String(r.link || '').trim(),
+      visitas_anio: tipo === 'prospecto' ? null : (visitas && visitas > 0 ? Math.min(visitas, 52) : (tipo === 'serrana' ? 3 : 2)),
+      volver_meses: tipo === 'prospecto' ? (volver != null && volver >= 0 ? Math.min(volver, 36) : null) : null,
+      codigo_ventas: String(r.codigo_ventas || '').trim().toUpperCase(), contacto: String(r.contacto || '').trim(), telefono: String(r.telefono || '').trim(),
+      observaciones: String(r.observaciones || '').trim(),
+      lat: coords ? coords.lat : null, lng: coords ? coords.lng : null, geo: coords ? 'ok' : 'pendiente'
+    }
+  };
+}
+
+const FIELDS = ['tipo', 'cadena', 'nombre', 'direccion', 'zona', 'ciudad', 'horario', 'link', 'visitas_anio', 'volver_meses', 'codigo_ventas', 'contacto', 'telefono', 'observaciones'];
+
+function sameClient(c, rec) {
+  if (c.codigo_ventas && rec.codigo_ventas && c.codigo_ventas === rec.codigo_ventas) return true;
+  if (c.lat != null && rec.lat != null && c.geo === 'ok' && rec.geo === 'ok' && meters(c, rec) <= 15) return true;
+  return norm(c.nombre) === norm(rec.nombre) && norm(rec.direccion) !== '' && norm(c.direccion) === norm(rec.direccion);
+}
+
 // Compara cada fila con la base y arma la vista previa de la importación.
-// ubicar(direccion, zona) → {lat, lng, fuente} | null : ubica por dirección cuando no hay link de Maps
-async function analyze(rows, existing, ubicar) {
+async function analyze(rows, existing, barriosConocidos) {
   const errores = [];
   const valid = [];
-  const sinLink = [];
   await mapLimit(rows, 6, async (r) => {
-    const problems = [];
-    if (!['BEC', 'MAN'].includes(r.empresa)) problems.push('Empresa debe ser BEC o MAN');
-    if (!r.nombre) problems.push('Falta el nombre');
-    if (!r.zona) problems.push('Falta la zona');
-    let coords = null;
-    if (r.link) {
-      coords = await resolveLink(r.link);
-      if (!coords) problems.push('No se pudo leer la ubicación del link de Maps');
-    } else if (!r.direccion) problems.push('Falta la dirección (o el link de Google Maps)');
-    if (problems.length) { errores.push({ fila: r.fila, nombre: r.nombre, motivo: problems.join(' · ') }); return; }
-    const rec = { ...r, horario: cleanHorario(r.horario), lat: coords?.lat ?? null, lng: coords?.lng ?? null, geo_fuente: 'link' };
-    valid.push(rec);
-    if (!coords) sinLink.push(rec);
+    const { rec, problems } = await normalizar(r, barriosConocidos);
+    if (problems) errores.push({ fila: r.fila, nombre: r.nombre, motivo: problems.join(' · ') });
+    else valid.push(rec);
   });
-  // Sin link: si ya existía con la misma dirección, se conserva su ubicación; si no, se ubica por dirección
-  for (const rec of sinLink.sort((a, b) => a.fila - b.fila)) {
-    const prev = existing.find((c) => (rec.codigo && c.codigo === rec.codigo) || (norm(c.nombre) === norm(rec.nombre) && norm(c.direccion) === norm(rec.direccion)));
-    if (prev && prev.lat != null && norm(prev.direccion) === norm(rec.direccion) && norm(prev.zona) === norm(rec.zona)) {
-      Object.assign(rec, { lat: prev.lat, lng: prev.lng, link: prev.link || '', geo_fuente: prev.geo_fuente || 'link' });
-      continue;
-    }
-    const u = ubicar ? await ubicar(rec.direccion, rec.zona) : null;
-    if (u) Object.assign(rec, { lat: u.lat, lng: u.lng, geo_fuente: u.fuente });
-    else {
-      valid.splice(valid.indexOf(rec), 1);
-      errores.push({ fila: rec.fila, nombre: rec.nombre, motivo: 'No se encontró la dirección en el mapa: agregá el link de Google Maps' });
-    }
-  }
   valid.sort((a, b) => a.fila - b.fila);
 
-  const findMatch = (rec, pool) => pool.find((c) =>
-    (rec.codigo && c.codigo && rec.codigo === c.codigo) ||
-    // misma ubicación solo cuenta si las dos vienen de un link de Maps (las ubicadas por dirección son aproximadas)
-    (c.lat != null && rec.lat != null && (c.geo_fuente || 'link') === 'link' && (rec.geo_fuente || 'link') === 'link' && meters(c, rec) <= 15) ||
-    (norm(c.nombre) === norm(rec.nombre) && norm(c.direccion) === norm(rec.direccion) && norm(rec.direccion) !== ''));
-
-  // Repetidos dentro del mismo archivo: queda la última fila
   const unique = [];
   let repetidasArchivo = 0;
   for (const rec of valid) {
-    const prev = findMatch(rec, unique);
+    const prev = unique.find((u) => sameClient(u, rec));
     if (prev) { Object.assign(prev, rec); repetidasArchivo++; } else unique.push({ ...rec });
   }
 
   const nuevas = [], actualizadas = [], sinCambios = [], posibles = [];
-  const fields = ['empresa', 'nombre', 'direccion', 'zona', 'horario', 'link', 'codigo'];
-  const aprox = unique.filter((r) => r.geo_fuente !== 'link').length;
   for (const rec of unique) {
-    const match = findMatch(rec, existing);
+    const match = existing.find((c) => sameClient(c, rec));
     if (match) {
-      if (!rec.codigo) rec.codigo = match.codigo || ''; // si el archivo no trae código, se conserva el que tenía
-      const changes = fields.filter((f) => String(match[f] ?? '') !== String(rec[f] ?? ''));
+      if (!rec.link && match.lat != null && norm(match.direccion) === norm(rec.direccion)) { rec.lat = match.lat; rec.lng = match.lng; rec.geo = match.geo; }
+      const changes = FIELDS.filter((f) => f !== 'link' || rec.link).filter((f) => String(match[f] ?? '') !== String(rec[f] ?? ''));
+      if (!rec.link) rec.link = match.link;
       if (changes.length || !match.active) actualizadas.push({ ...rec, id: match.id, cambios: changes, reactivar: !match.active });
       else sinCambios.push({ ...rec, id: match.id });
     } else {
@@ -178,136 +211,62 @@ async function analyze(rows, existing, ubicar) {
     }
   }
   errores.sort((a, b) => a.fila - b.fila);
-  return { nuevas, actualizadas, sinCambios, posibles, errores, repetidasArchivo, aprox };
+  return { nuevas, actualizadas, sinCambios, posibles, errores, repetidasArchivo };
 }
 
-async function templateWorkbook() {
-  const wb = new ExcelJS.Workbook();
-  const ws = wb.addWorksheet('Clientes');
-  const headers = ['Empresa', 'Nombre', 'Dirección', 'Zona', 'Horario', 'Link Google Maps', 'Código ventas'];
-  ws.addRow(headers);
-  ws.addRow(['Obligatorio', 'Obligatorio', 'Obligatorio', 'Obligatorio', 'Opcional', 'Opcional (si no está, se ubica por la dirección)', 'Opcional (Disco, Devoto, Geant)']);
-  ws.addRow(['BEC', 'Restaurante Ejemplo', 'Av. Ejemplo 1234', 'El Pinar', '', 'https://www.google.com/maps?q=-34.7950,-55.8900', '']);
-  ws.addRow(['MAN', 'Supermercado Ejemplo · Suc. Centro', 'Calle Ejemplo 567', 'Solymar', '10:00-12:00', 'https://www.google.com/maps?q=-34.8230,-55.9550', 'DISCO27']);
-  ws.getRow(1).font = { name: 'Arial', bold: true, color: { argb: 'FFFFFFFF' } };
-  ws.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF17201B' } };
-  ws.getRow(2).font = { name: 'Arial', italic: true, size: 9, color: { argb: 'FF5B635E' } };
-  [3, 4].forEach((r) => {
-    ws.getRow(r).font = { name: 'Arial', italic: true, color: { argb: 'FF3F4642' } };
-    ws.getRow(r).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEEF5F1' } };
-  });
-  ws.getCell('H3').value = '← filas de ejemplo: se ignoran al importar, podés borrarlas';
-  ws.getCell('H3').font = { name: 'Arial', size: 9, color: { argb: 'FF8F3A14' } };
-  [10, 36, 28, 16, 14, 52, 16, 46].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
-  for (let r = 3; r <= 1000; r++) ws.getCell(`A${r}`).dataValidation = { type: 'list', allowBlank: true, formulae: ['"BEC,MAN"'], showErrorMessage: true, errorTitle: 'Empresa', error: 'Elegí BEC (restaurantes) o MAN (supermercados).' };
-  ws.views = [{ state: 'frozen', ySplit: 2 }];
-  const ins = wb.addWorksheet('Instrucciones');
-  [
-    ['Cómo completar e importar', true],
-    ['1. Una fila por sucursal en la hoja Clientes, desde la fila 5.', false],
-    ['2. Empresa: BEC para restaurantes, MAN para supermercados.', false],
-    ['3. Si un cliente tiene varias sucursales, una fila por sucursal (ej.: Supermercado X · Suc. Centro).', false],
-    ['4. Zona: barrio o zona de recorrida (El Pinar, Solymar…). Escribila siempre igual.', false],
-    ['5. Horario: opcional, formato 10:00-12:00. Vacío = sin restricción.', false],
-    ['6. Link Google Maps (opcional): en Maps, tocá la sucursal → Compartir → Copiar vínculo. Si no lo ponés, el sistema ubica la sucursal por dirección y zona (aproximado).', false],
-    ['7. Código ventas: solo para Disco, Devoto y Geant. Es el código de sucursal de la planilla de ventas (ej.: DISCO27, DEV3005, GEANT1).', false],
-    ['', false],
-    ['Qué pasa al importar', true],
-    ['• Cada archivo se SUMA a la base: no reemplaza lo que ya está cargado.', false],
-    ['• Si una sucursal ya existe (misma ubicación, o mismo nombre y dirección) se actualiza y no se duplica.', false],
-    ['• Antes de confirmar ves un resumen: nuevas, actualizadas, sin cambios, posibles repetidos y errores.', false],
-    ['• Las filas con errores no se importan; se indica la fila y el motivo para corregirla.', false]
-  ].forEach(([t, b], i) => { const c = ins.getCell(`A${i + 1}`); c.value = t; c.font = { name: 'Arial', bold: b, size: b ? 13 : 11 }; });
-  ins.getColumn(1).width = 110;
-  return wb;
-}
+// ---------- Ventas (Consulta Factura Sucursal de GIA, o la plantilla) ----------
+const VHEAD = {
+  fecha: (h) => h === 'fecha',
+  documento: (h) => h === 'documento' || h === 'tipo de doc' || h === 'tipo doc',
+  numero: (h) => h === 'numero' || h === 'comprobante',
+  cliente: (h) => h === 'cliente',
+  sucursal: (h) => h === 'sucursal',
+  packs: (h) => h === 'packs' || h === 'cantidad'
+};
 
-// ---------- Planilla de ventas (Disco, Devoto y Geant) ----------
-function cadenaDe(cliente, codigo) {
-  const c = String(cliente || '').toUpperCase(), k = String(codigo || '').toUpperCase();
-  if (c.includes('DISCO')) return 'Disco';
-  if (c.includes('DEVOTO')) return 'Devoto';
-  if (c.includes('GEANT') || c.includes('AMELUZ') || c.includes('ODALER') || k.startsWith('GEANT')) return 'Geant';
+function toYmd(v) {
+  if (v instanceof Date) return v.toISOString().slice(0, 10);
+  if (typeof v === 'number') return new Date(Math.round((v - 25569) * 86400000)).toISOString().slice(0, 10);
+  const s = cellText(v).trim();
+  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if (m) return `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
   return null;
 }
 
-function aNumero(v) {
-  if (v && typeof v === 'object' && v.result != null) v = v.result;
-  if (typeof v === 'number') return v;
-  const t = cellText(v).replace(/[^0-9.,-]/g, '');
-  if (!t) return null;
-  // 1.234,56 (Uruguay) o 1234.56
-  const n = /,\d{1,2}$/.test(t) ? Number(t.replace(/\./g, '').replace(',', '.')) : Number(t.replace(/,/g, ''));
-  return Number.isFinite(n) ? n : null;
-}
-
-function aFecha(v) {
-  if (v instanceof Date) return v;
-  if (typeof v === 'number' && v > 20000 && v < 80000) return new Date(Math.round((v - 25569) * 86400000));
-  if (typeof v === 'string') {
-    const m = v.trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
-    if (m) return new Date(Date.UTC(+m[3], +m[2] - 1, +m[1]));
-    const d = new Date(v);
-    if (!isNaN(d)) return d;
-  }
-  return null;
-}
-
-async function readVentas(buffer) {
-  const wb = await loadXlsx(buffer);
-  const hojas = [...wb.worksheets].sort((a, b) => (/control|factura/i.test(b.name) ? 1 : 0) - (/control|factura/i.test(a.name) ? 1 : 0));
-  for (const ws of hojas) {
-    let hdr = null, cols = null;
-    for (let r = 1; r <= Math.min(60, ws.rowCount); r++) {
-      const m = { suc: [] };
+async function readVentas(buffer, filename) {
+  const wb = await loadWorkbook(buffer, filename);
+  for (const ws of wb.worksheets) {
+    let head = null;
+    for (let r = 1; r <= Math.min(60, ws.rowCount) && !head; r++) {
+      const m = {};
       ws.getRow(r).eachCell({ includeEmpty: false }, (cell, col) => {
         const h = norm(cellText(cell.value));
-        if (h === 'fecha') m.fecha = col;
-        else if (h === 'documento') m.doc = col;
-        else if (h === 'cliente') m.cliente = col;
-        else if (h === 'sucursal') m.suc.push(col);
-        else if (/^(importe|monto|total)/.test(h) && !m.importe) m.importe = col;
-        else if (/^(numero|nro|n)$/.test(h) && !m.num) m.num = col;
+        for (const [k, t] of Object.entries(VHEAD)) if (!m[k] && t(h)) { m[k] = col; break; }
       });
-      if (m.fecha && m.cliente && m.suc.length) { hdr = r; cols = m; break; }
+      if (m.fecha && m.documento && m.cliente && m.sucursal && m.packs) head = { r, m };
     }
-    if (!cols) continue;
-    // De las columnas "Sucursal", la del código es la que casi no tiene espacios
-    let codeCol = cols.suc[0], nameCol = cols.suc[1] || null;
-    if (cols.suc.length > 1) {
-      const spaces = cols.suc.map((c) => { let n = 0; for (let r = hdr + 1; r <= Math.min(ws.rowCount, hdr + 400); r++) if (/\s/.test(cellText(ws.getRow(r).getCell(c).value).trim())) n++; return n; });
-      if (spaces[1] < spaces[0]) { codeCol = cols.suc[1]; nameCol = cols.suc[0]; }
-    }
-    const out = new Map();
-    const facturas = [];
-    let filas = 0;
-    for (let r = hdr + 1; r <= ws.rowCount; r++) {
+    if (!head) continue;
+    const rows = [];
+    let invalidas = 0;
+    for (let r = head.r + 1; r <= ws.rowCount; r++) {
       const row = ws.getRow(r);
-      const fecha = aFecha(row.getCell(cols.fecha).value);
-      if (!fecha) continue;
-      const doc = cellText(cols.doc ? row.getCell(cols.doc).value : 'FAC').trim().toUpperCase();
-      const codigo = cellText(row.getCell(codeCol).value).trim().toUpperCase().replace(/\s+/g, '');
-      const esNc = /CRED|NC/i.test(doc);
-      // Historial para el análisis comercial: facturas y notas de crédito de todas las sucursales con código
-      if (codigo && codigo !== 'N/A' && codigo !== 'NULL' && (esNc || /FAC|TICK/i.test(doc))) {
-        const imp = cols.importe ? aNumero(row.getCell(cols.importe).value) : null;
-        const numero = cols.num ? cellText(row.getCell(cols.num).value).trim() : '';
-        facturas.push({ codigo, fecha: fecha.toISOString().slice(0, 10), doc, numero: numero || `f${r}`, importe: Number.isFinite(imp) ? Math.abs(imp) : null, nc: esNc ? 1 : 0 });
-      }
-      if (!/FAC/i.test(doc) || esNc) continue; // solo facturas, no notas de crédito
-      const cadena = cadenaDe(cellText(row.getCell(cols.cliente).value), codigo);
-      if (!cadena || !codigo || codigo === 'N/A') continue;
-      filas++;
-      const nombre = nameCol ? cellText(row.getCell(nameCol).value).trim() : '';
-      const e = out.get(codigo) || { codigo, cadena, nombre: '', ultima: null, facturas: 0 };
-      e.facturas++;
-      if (!e.ultima || fecha > e.ultima) { e.ultima = fecha; if (nombre && nombre !== 'null') e.nombre = nombre; }
-      if (!e.nombre && nombre && nombre !== 'null') e.nombre = nombre;
-      out.set(codigo, e);
+      const g = (k) => row.getCell(head.m[k]).value;
+      const fecha = toYmd(g('fecha'));
+      const documento = cellText(g('documento')).trim().toUpperCase();
+      const sucursal = cellText(g('sucursal')).trim().toUpperCase();
+      const cliente = cellText(g('cliente')).trim();
+      const packs = Number(cellText(g('packs')).replace(',', '.'));
+      if (!fecha && !documento && !sucursal) continue;
+      if (/^(obligatorio|opcional)/i.test(documento) || /^(obligatorio|opcional)/i.test(cliente)) continue;
+      if (head.m.numero && /ejemplo/i.test(cellText(g('numero')))) continue;
+      if (!fecha || !sucursal || !cliente || !Number.isFinite(packs) || !/^(SFAC|SNCRED)$/.test(documento)) { invalidas++; continue; }
+      rows.push({ fecha, documento, numero: head.m.numero ? cellText(g('numero')).trim() : '', cliente, sucursal, packs: documento === 'SNCRED' ? -Math.abs(packs) : packs });
     }
-    if (out.size || facturas.length) return { hoja: ws.name, filas, facturas, sucursales: [...out.values()].map((e) => ({ ...e, ultima: e.ultima.toISOString().slice(0, 10) })) };
+    return { rows, invalidas, hoja: ws.name };
   }
-  throw new Error('No encontré ventas de Disco, Devoto o Geant. La planilla tiene que tener columnas FECHA, DOCUMENTO, CLIENTE y SUCURSAL.');
+  throw new Error('No encontré las columnas FECHA, DOCUMENTO, CLIENTE, SUCURSAL y PACKS. Subí la Consulta Factura Sucursal de GIA o la plantilla de ventas.');
 }
 
-module.exports = { readRows, analyze, templateWorkbook, readVentas, norm, cleanHorario, parseCoords };
+module.exports = { readComercios, analyze, readVentas, norm, cleanHorario, parseCoords, TIPO_NOMBRE, FIELDS, sameClient, normalizar };
